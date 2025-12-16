@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<title>RC Joystick MQTT (x digital, y analog)</title>
+<style>
+  body {
+    background: #111;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    gap: 20px;
+    flex-direction: column;
+  }
+  #base {
+    width: 220px; height: 220px;
+    background: #222;
+    border-radius: 50%;
+    position: relative;
+    touch-action: none;
+    user-select: none;
+    border: 2px solid #333;
+  }
+  #knob {
+    width: 80px; height: 80px;
+    background: #555;
+    border-radius: 50%;
+    position: absolute;
+    left: 70px; top: 70px;
+    box-shadow: 0 10px 24px rgba(0,0,0,.45);
+  }
+  #info {
+    color: #0f0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    font-size: 16px;
+    white-space: pre;
+    text-align: center;
+  }
+</style>
+</head>
+
+<body>
+<div id="base"><div id="knob"></div></div>
+<div id="info">x=0 y=0
+MQTT: (not connected)</div>
+
+<!-- ✅ 브라우저에서 MQTT 쓰려면 mqtt.js 필요 -->
+<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+
+<script>
+/** ====== MQTT 설정 ====== */
+const RPI_IP = "";     //ip확인 후 반드시 변경할 것
+const WS_URL = `ws://${RPI_IP}:9001`;
+const TOPIC  = "rccar/joystick";
+
+/** mqtt client */
+const client = mqtt.connect(WS_URL, {
+  reconnectPeriod: 1000,  // 1초마다 재연결
+  connectTimeout: 4000
+});
+
+let mqttStatus = "(connecting...)";
+client.on("connect", () => {
+  mqttStatus = "connected ✅";
+  console.log("[mqtt] connected", WS_URL);
+});
+client.on("reconnect", () => {
+  mqttStatus = "reconnecting...";
+});
+client.on("error", (err) => {
+  mqttStatus = "error ❌";
+  console.log("[mqtt] error", err);
+});
+client.on("close", () => {
+  mqttStatus = "closed";
+});
+
+/** ====== Joystick UI ====== */
+const base = document.getElementById("base");
+const knob = document.getElementById("knob");
+const info = document.getElementById("info");
+
+const R = 70;               // 노브 이동 반경
+const DEADZONE = 12;        // 이 안이면 stop
+const MAX_Y = 115;          // 조향 최대
+const MAX_ANGLE = 70;       // 70도까지만 선형, 이후 포화
+const SEND_ON_MOVE = true;  // move 때 계속 보내기
+
+let dragging = false;
+
+// 전송 rate 제한(너무 많이 보내지 않게) - 20Hz
+const SEND_HZ = 20;
+let lastSend = 0;
+
+function canSendNow() {
+  const now = performance.now();
+  const interval = 1000 / SEND_HZ;
+  if (now - lastSend < interval) return false;
+  lastSend = now;
+  return true;
+}
+
+/** ✅ MQTT publish (payload: {x, y}) */
+function send(x, y) {
+  // rate limit: move 중일 때만 제한, stop은 즉시 보내기
+  const isStop = (x === 0 && y === 0);
+  if (!isStop && !canSendNow()) return;
+
+  const payload = JSON.stringify({ x, y });
+
+  if (client.connected) {
+    client.publish(TOPIC, payload);
+  }
+
+  console.log("SEND", { x, y });
+  info.innerText = `x=${x} y=${y.toFixed(1)}\nMQTT: ${mqttStatus} (${client.connected ? "online" : "offline"})`;
+}
+
+function clampToCircle(dx, dy) {
+  const dist = Math.hypot(dx, dy);
+  if (dist <= R) return { dx, dy, dist };
+  const k = R / dist;
+  return { dx: dx * k, dy: dy * k, dist: R };
+}
+
+/**
+ * ✅ 핵심:
+ * - x: dy 기준으로 앞(+1)/뒤(-1), 데드존이면 0
+ * - y: 연속 조향(-115~115), 각도 0~70에서만 선형 증가, 이후 포화
+ * - 후진이어도 y 그대로 반영 가능
+ */
+function compute(clientX, clientY) {
+  const rect = base.getBoundingClientRect();
+  let dx = clientX - rect.left - rect.width / 2;
+  let dy = clientY - rect.top  - rect.height / 2;
+
+  const clipped = clampToCircle(dx, dy);
+  dx = clipped.dx;
+  dy = clipped.dy;
+  const dist = clipped.dist;
+
+  // 노브 표시
+  knob.style.left = `${dx + rect.width/2 - 40}px`;
+  knob.style.top  = `${dy + rect.height/2 - 40}px`;
+
+  // 0) 데드존: stop
+  if (dist < DEADZONE) {
+    send(0, 0);
+    return;
+  }
+
+  // 1) x는 디지털: 위면 +1, 아래면 -1
+  const x = (dy < 0) ? 1 : -1;
+
+  // 2) y는 연속 조향
+  // 정면축 대비 좌우 각도: atan2(|dx|, |dy|)
+  // 70도까지만 선형, 이후 포화
+  const angleDeg = Math.min(
+    Math.abs(Math.atan2(Math.abs(dx), Math.abs(dy)) * 180 / Math.PI),
+    MAX_ANGLE
+  );
+
+  // 0~115
+  let yMag = (angleDeg / MAX_ANGLE) * MAX_Y;
+
+  // 방향 부호: 왼쪽(+), 오른쪽(-)  (원하면 부호 반대로 뒤집어도 됨)
+  const y = (dx < 0) ? +yMag : -yMag;
+
+  if (SEND_ON_MOVE) send(x, y);
+}
+
+function resetKnob() {
+  knob.style.left = "70px";
+  knob.style.top  = "70px";
+}
+
+/** 이벤트 */
+base.addEventListener("pointerdown", (e) => {
+  dragging = true;
+  base.setPointerCapture(e.pointerId);
+  compute(e.clientX, e.clientY);
+});
+
+base.addEventListener("pointermove", (e) => {
+  if (!dragging) return;
+  compute(e.clientX, e.clientY);
+});
+
+base.addEventListener("pointerup", () => {
+  dragging = false;
+  resetKnob();
+  // ✅ 드래그 놓으면 즉시 stop
+  send(0, 0);
+});
+
+base.addEventListener("pointercancel", () => {
+  dragging = false;
+  resetKnob();
+  send(0, 0);
+});
+
+// 화면 로딩 후 상태 표시 갱신
+setInterval(() => {
+  info.innerText = info.innerText.split("\n")[0] + "\n" +
+                   `MQTT: ${mqttStatus} (${client.connected ? "online" : "offline"})`;
+}, 500);
+</script>
+</body>
+</html>
